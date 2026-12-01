@@ -1,0 +1,168 @@
+"""Guild-scoped storage. schema_version tracks additive migrations."""
+
+import asyncio
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import aiosqlite
+
+from core.backup import snapshot
+
+MIGRATIONS = [
+    """
+    CREATE TABLE settings(guild INTEGER, section TEXT, key TEXT, value TEXT NOT NULL,
+        PRIMARY KEY(guild, section, key));
+    CREATE TABLE history(id INTEGER PRIMARY KEY, guild INTEGER NOT NULL, actor INTEGER,
+        action TEXT NOT NULL, target INTEGER, reason TEXT, at TEXT DEFAULT CURRENT_TIMESTAMP);
+    CREATE INDEX history_lookup ON history(guild,target,id);
+    CREATE TABLE warnings(id INTEGER PRIMARY KEY, guild INTEGER, member INTEGER, actor INTEGER,
+        reason TEXT NOT NULL, at TEXT DEFAULT CURRENT_TIMESTAMP);
+    """,
+    """
+    CREATE TABLE ticket_categories(guild INTEGER, name TEXT, staff INTEGER NOT NULL, parent INTEGER NOT NULL,
+        welcome TEXT NOT NULL, one_open INTEGER NOT NULL, PRIMARY KEY(guild,name));
+    CREATE TABLE ticket_panels(message INTEGER PRIMARY KEY, guild INTEGER NOT NULL, categories TEXT NOT NULL, style TEXT NOT NULL);
+    CREATE TABLE tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, guild INTEGER NOT NULL, channel INTEGER UNIQUE,
+        creator INTEGER NOT NULL, staff INTEGER NOT NULL, category TEXT NOT NULL, claimed INTEGER,
+        created TEXT DEFAULT CURRENT_TIMESTAMP, closed TEXT, status TEXT NOT NULL, reason TEXT, transcript TEXT);
+    CREATE INDEX tickets_creator ON tickets(guild,creator,status);
+    """,
+]
+
+
+# Only these developer-defined identifiers can be interpolated into SQL.
+SECTION_TABLE = {
+    "general": "guild_configuration",
+    "autoroles": "auto_roles",
+    "role_panels": "reaction_roles",
+    "welcome": "welcome_configuration",
+    "goodbye": "goodbye_configuration",
+    "security": "antinuke_configuration",
+    "whitelist": "whitelists",
+    "extraowners": "extra_owners",
+    "automod": "automod_configuration",
+    "badwords": "blacklisted_words",
+    "command_roles": "permission_settings",
+    "emergency_staff": "staff_configuration",
+    "logs": "logging_channels",
+    "media": "media_configuration",
+    "notifications": "notification_subscriptions",
+    "vanity": "vanity_roles",
+    "react": "automatic_reactions",
+    "afk": "afk_users",
+    "temp_roles": "temporary_roles",
+}
+MIGRATIONS.append(
+    "\n".join(
+        f"CREATE TABLE {table}(guild INTEGER NOT NULL, section TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(guild,section,key));"
+        f"INSERT INTO {table} SELECT * FROM settings WHERE section='{section}';"
+        f"DELETE FROM settings WHERE section='{section}';"
+        for section, table in SECTION_TABLE.items()
+    )
+)
+MIGRATIONS.append("""
+    CREATE TABLE ticket_transcripts(ticket INTEGER PRIMARY KEY REFERENCES tickets(id),
+        filename TEXT NOT NULL, exported TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+    INSERT INTO ticket_transcripts(ticket,filename) SELECT id,transcript FROM tickets WHERE transcript IS NOT NULL;
+""")
+
+
+class Store:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.lock = asyncio.Lock()
+
+    async def open(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = await aiosqlite.connect(self.path, isolation_level=None)
+        self.conn.row_factory = aiosqlite.Row
+        try:
+            await self.conn.execute("PRAGMA journal_mode=WAL")
+            await self.conn.execute("PRAGMA foreign_keys=ON")
+            version = (await self.one("PRAGMA user_version"))[0]
+            if version > len(MIGRATIONS):
+                raise RuntimeError("This database requires a newer bot version.")
+            if 0 < version < len(MIGRATIONS):
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+                dest = self.path.parent / "backups" / f"{self.path.name}.v{version}.{stamp}.db"
+                await asyncio.to_thread(snapshot, self.path, dest)
+            for index, sql in enumerate(MIGRATIONS[version:], version + 1):
+                await self.conn.executescript(
+                    f"BEGIN IMMEDIATE;\n{sql}\nPRAGMA user_version={index};\nCOMMIT;"
+                )
+        except BaseException:
+            await self.conn.close()
+            raise
+        return self
+
+    async def close(self):
+        await self.conn.close()
+
+    async def execute(self, sql, *params):
+        async with self.conn.execute(sql, params) as cur:
+            return cur.rowcount
+
+    async def rows(self, sql, *params):
+        async with self.conn.execute(sql, params) as cur:
+            return await cur.fetchall()
+
+    async def one(self, sql, *params):
+        async with self.conn.execute(sql, params) as cur:
+            return await cur.fetchone()
+
+    async def clear(self, guild, section, pattern="%"):
+        table = SECTION_TABLE.get(section, "settings")
+        return await self.execute(
+            f"DELETE FROM {table} WHERE guild=? AND section=? AND key LIKE ?",
+            guild,
+            section,
+            pattern,
+        )
+
+    async def get(self, guild, section, key, default=None):
+        table = SECTION_TABLE.get(section, "settings")
+        row = await self.one(
+            f"SELECT value FROM {table} WHERE guild=? AND section=? AND key=?",
+            guild,
+            section,
+            str(key),
+        )
+        return json.loads(row[0]) if row else default
+
+    async def put(self, guild, section, key, value):
+        table = SECTION_TABLE.get(section, "settings")
+        await self.execute(
+            f"INSERT INTO {table} VALUES(?,?,?,?) ON CONFLICT(guild,section,key) DO UPDATE SET value=excluded.value",
+            guild,
+            section,
+            str(key),
+            json.dumps(value),
+        )
+
+    async def drop(self, guild, section, key):
+        table = SECTION_TABLE.get(section, "settings")
+        return await self.execute(
+            f"DELETE FROM {table} WHERE guild=? AND section=? AND key=?", guild, section, str(key)
+        )
+
+    async def entries(self, guild, section):
+        table = SECTION_TABLE.get(section, "settings")
+        return {
+            r[0]: json.loads(r[1])
+            for r in await self.rows(
+                f"SELECT key,value FROM {table} WHERE guild=? AND section=? ORDER BY key",
+                guild,
+                section,
+            )
+        }
+
+    async def audit(self, guild, actor, action, target=None, reason=None):
+        await self.execute(
+            "INSERT INTO history(guild,actor,action,target,reason) VALUES(?,?,?,?,?)",
+            guild,
+            actor,
+            action,
+            target,
+            reason,
+        )

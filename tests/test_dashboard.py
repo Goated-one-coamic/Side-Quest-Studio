@@ -1,0 +1,42 @@
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock
+
+import discord
+
+from cogs.administration import SECTIONS, Dashboard
+from cogs.help import visible
+from core.ui import card
+from main import Cosmic
+
+
+class Navigation(unittest.IsolatedAsyncioTestCase):
+    async def test_visibility_and_dashboard(self):
+        with tempfile.TemporaryDirectory() as folder:
+            async with Cosmic(Path(folder) / "test.db") as bot:
+                await bot.load_project()
+                user = NS(id=8, guild_permissions=discord.Permissions.none(), roles=[])
+                ctx = NS(
+                    bot=bot,
+                    guild=NS(id=5, owner_id=99),
+                    author=user,
+                    command=bot.get_command("help"),
+                    interaction=None,
+                )
+                await bot.db.put(5, "command_roles", "info ping", [7])
+                allowed = {c.qualified_name for c in await visible(ctx)}
+                self.assertIn("help", allowed)
+                self.assertNotIn("dashboard", allowed)
+                self.assertNotIn("info ping", allowed)
+                self.assertNotIn("automod ignore reset", allowed)
+                menu = Dashboard(ctx, {s: [card(s)] for s in SECTIONS})
+                select = next(c for c in menu.children if isinstance(c, discord.ui.Select))
+                select._values = ["Tickets"]
+                i = NS(response=AsyncMock(), user=user)
+                self.assertFalse(await menu.interaction_check(i))
+                user.guild_permissions = discord.Permissions.all()
+                self.assertTrue(await menu.interaction_check(i))
+                await select.callback(i)
+                self.assertEqual(menu.pages[0].title, "Tickets")
