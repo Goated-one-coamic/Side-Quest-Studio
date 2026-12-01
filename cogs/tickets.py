@@ -250,10 +250,12 @@ class Tickets(commands.Cog):
         for token in categories.split("|"):
             fields = [v.strip() for v in token.split("~")]
             name = fields[0]
-            if not await ctx.bot.db.one(
-                "SELECT 1 FROM ticket_categories WHERE guild=? AND name=?", ctx.guild.id, name
-            ):
-                raise ValueError(f"Unknown category: {name}")
+            require(
+                await ctx.bot.db.one(
+                    "SELECT 1 FROM ticket_categories WHERE guild=? AND name=?", ctx.guild.id, name
+                ),
+                f"Unknown ticket category: {name}. Create it first with ticket category.",
+            )
             label = fields[1] if len(fields) > 1 and fields[1] else name
             emoji = fields[2] if len(fields) > 2 and fields[2] else None
             style = fields[3] if len(fields) > 3 else "primary"
