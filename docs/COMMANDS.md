@@ -274,7 +274,7 @@ Discord’s standard bot API does not expose members’ invoices or private bill
 | `!ticket controls` | `/ticket controls` | ticket staff | Repost persistent controls in an existing ticket channel. |
 | `!ticket delete` | `/ticket delete` | ticket staff | Delete the current ticket. |
 | `!ticket lock` | `/ticket lock` | ticket staff | Lock the current ticket to prevent opener replies. |
-| `!ticket panel <channel> <title> <description> <categories> ["buttons"\|"select"=buttons] [color=#9b59b6] [thumbnail] [image] [footer=Cosmic ki baddie]` | `/ticket panel` | administrator | Publish a panel. Separate categories with \| and optional label, emoji, style with ~. |
+| `!ticket panel <channel> <title> <description> [categories] ["buttons"\|"select"=buttons] [color=#9b59b6] [thumbnail] [image] [footer=Cosmic ki baddie]` | `/ticket panel` | administrator | Publish a panel. Separate categories with \| and optional label, emoji, style with ~. |
 | `!ticket remove <member>` | `/ticket remove` | ticket staff | Remove the current ticket. |
 | `!ticket rename <value>` | `/ticket rename` | ticket staff | Rename the current ticket. |
 | `!ticket reopen` | `/ticket reopen` | ticket staff | Reopen the current ticket. |

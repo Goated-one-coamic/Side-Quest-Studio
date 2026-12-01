@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import json
+import re
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,6 +36,52 @@ def private_access(guild, member, role):
 
 def staff(row, member):
     return member.guild_permissions.administrator or any(r.id == row["staff"] for r in member.roles)
+
+
+# Category names and optional button fields share a text option in prefix and slash commands.
+# Escape the two separators when inserting a saved name into that option.
+PANEL_TOKENS = re.compile(r"\\([\\|~])|([|~])")
+
+
+def escape_field(value):
+    return re.sub(r"([\\|~])", r"\\\1", value)
+
+
+def panel_fields(value):
+    entries = []
+    fields = []
+    start = 0
+    text = ""
+    for match in PANEL_TOKENS.finditer(value):
+        text += value[start : match.start()]
+        start = match.end()
+        escaped, separator = match.groups()
+        if escaped:
+            text += escaped
+            continue
+        fields.append(text.strip())
+        text = ""
+        if separator == "|":
+            entries.append(fields)
+            fields = []
+    fields.append((text + value[start:]).strip())
+    entries.append(fields)
+    return entries
+
+
+def resolve_category(entered, names):
+    if entered in names:
+        return entered
+    matches = [name for name in names if name.strip().casefold() == entered.strip().casefold()]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        raise commands.BadArgument(
+            "Several saved categories match. Choose the exact name from the suggestions."
+        )
+    raise commands.BadArgument(
+        f"Unknown ticket category `{entered[:70]}`. Choose a saved name or create one with /ticket setup."
+    )
 
 
 class TicketView(discord.ui.View):
@@ -218,6 +265,8 @@ class Tickets(commands.Cog):
     ):
         """Save a ticket category, private staff role, channel category and greeting."""
         require(not staff_role.is_default(), "Choose a private staff role.")
+        name = name.strip()
+        require(bool(name), "Enter a ticket category name.")
         await ctx.bot.db.execute(
             """INSERT INTO ticket_categories VALUES(?,?,?,?,?,?) ON CONFLICT(guild,name)
             DO UPDATE SET staff=excluded.staff,parent=excluded.parent,welcome=excluded.welcome,one_open=excluded.one_open""",
@@ -230,15 +279,25 @@ class Tickets(commands.Cog):
         )
         await reply(ctx, f"Category {name} saved. Use ticket panel to publish it.")
 
+    async def category_names(self, guild_id):
+        rows = await self.bot.db.rows(
+            "SELECT name FROM ticket_categories WHERE guild=? ORDER BY name COLLATE NOCASE, name",
+            guild_id,
+        )
+        return [row["name"] for row in rows]
+
     @gated("administrator")
     @ticket.command(name="panel")
+    @discord.app_commands.describe(
+        categories="Choose a name saved with /ticket setup. Separate multiple categories with |."
+    )
     async def panel(
         self,
         ctx,
         channel: discord.TextChannel,
         title: str,
         description: str,
-        categories: str,
+        categories: str = "",
         layout: Literal["buttons", "select"] = "buttons",
         color: discord.Color = discord.Color.purple(),
         thumbnail: str = "",
@@ -246,14 +305,22 @@ class Tickets(commands.Cog):
         footer: str = "Cosmic ki baddie",
     ):
         """Publish a panel. Separate categories with | and optional label, emoji, style with ~."""
+        names = await self.category_names(ctx.guild.id)
+        if not names:
+            raise commands.BadArgument(
+                "This server has no ticket categories. Run /ticket setup first, then publish the panel."
+            )
+        if not categories.strip():
+            if len(names) != 1:
+                raise commands.BadArgument(
+                    "Choose a saved category in the categories field, or enter several separated by |."
+                )
+            entries = [[names[0]]]
+        else:
+            entries = panel_fields(categories)
         items = []
-        for token in categories.split("|"):
-            fields = [v.strip() for v in token.split("~")]
-            name = fields[0]
-            if not await ctx.bot.db.one(
-                "SELECT 1 FROM ticket_categories WHERE guild=? AND name=?", ctx.guild.id, name
-            ):
-                raise ValueError(f"Unknown category: {name}")
+        for fields in entries:
+            name = resolve_category(fields[0], names)
             label = fields[1] if len(fields) > 1 and fields[1] else name
             emoji = fields[2] if len(fields) > 2 and fields[2] else None
             style = fields[3] if len(fields) > 3 else "primary"
@@ -275,7 +342,12 @@ class Tickets(commands.Cog):
             embed.set_image(url=image)
         if thumbnail:
             embed.set_thumbnail(url=thumbnail)
-        panel = await channel.send(embed=embed, view=Panel(self, items, layout))
+        try:
+            panel = await channel.send(embed=embed, view=Panel(self, items, layout))
+        except discord.Forbidden as exc:
+            raise commands.CheckFailure(
+                f"I couldn't post the ticket panel in {channel.mention}. Check my View Channel, Send Messages, and Embed Links permissions there."
+            ) from exc
         await ctx.bot.db.execute(
             "INSERT INTO ticket_panels VALUES(?,?,?,?)",
             panel.id,
@@ -284,6 +356,47 @@ class Tickets(commands.Cog):
             layout,
         )
         await reply(ctx, f"Published {panel.jump_url}")
+
+    @panel.autocomplete("categories")
+    async def panel_categories(self, interaction: discord.Interaction, current: str):
+        if not interaction.guild:
+            return []
+        # Autocomplete runs outside the normal hybrid command checks.
+        try:
+            await self.bot.access(
+                SimpleNamespace(
+                    guild=interaction.guild,
+                    author=interaction.user,
+                    channel=interaction.channel,
+                    command=self.panel,
+                )
+            )
+        except commands.CheckFailure:
+            return []
+        names = await self.category_names(interaction.guild_id)
+        entries = panel_fields(current)
+        partial = entries.pop()
+        if len(partial) > 1 or len(entries) >= 25:
+            return []
+        prefix = "".join(
+            "~".join(escape_field(field) for field in entry) + "|" for entry in entries
+        )
+        try:
+            selected = {resolve_category(entry[0], names) for entry in entries}
+        except commands.BadArgument:
+            return []
+        choices = []
+        for name in names:
+            value = prefix + escape_field(name)
+            if (
+                name not in selected
+                and partial[0].casefold() in name.casefold()
+                and len(value) <= 100
+            ):
+                choices.append(discord.app_commands.Choice(name=name, value=value))
+                if len(choices) == 25:
+                    break
+        return choices
 
     async def open(self, i, name):
         await i.response.defer(ephemeral=True, thinking=True)
