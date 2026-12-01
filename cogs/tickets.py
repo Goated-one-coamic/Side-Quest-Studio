@@ -254,7 +254,7 @@ class Tickets(commands.Cog):
                 await ctx.bot.db.one(
                     "SELECT 1 FROM ticket_categories WHERE guild=? AND name=?", ctx.guild.id, name
                 ),
-                f"Unknown ticket category: {name}. Create it first with ticket category.",
+                f"Unknown ticket category: {name}. Create it first with ticket setup.",
             )
             label = fields[1] if len(fields) > 1 and fields[1] else name
             emoji = fields[2] if len(fields) > 2 and fields[2] else None
