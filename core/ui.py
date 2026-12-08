@@ -70,12 +70,12 @@ async def listing(ctx, title, lines):
 class Confirm(Owned):
     def __init__(self, user):
         super().__init__(user, timeout=30)
-        self.accepted = False
+        self.accepted_by = None
 
     @discord.ui.button(label="Confirm", style=discord.ButtonStyle.danger)
     async def confirm(self, interaction, button):
-        self.accepted = True
         await interaction.response.edit_message(content="Confirmed.", view=None)
+        self.accepted_by = interaction
         self.stop()
 
     @discord.ui.button(label="Cancel")
@@ -84,10 +84,15 @@ class Confirm(Owned):
         self.stop()
 
 
-async def confirmed(ctx, prompt):
-    view = Confirm(ctx.author.id)
-    await reply(ctx, prompt, view=view)
-    if await view.wait() or not view.accepted:
+async def confirmation(user_id, send, prompt):
+    view = Confirm(user_id)
+    await send(prompt, view=view)
+    if await view.wait() or view.accepted_by is None:
         raise commands.UserInputError("Operation cancelled or expired.")
+    return view.accepted_by
+
+
+async def confirmed(ctx, prompt):
+    await confirmation(ctx.author.id, lambda text, **kwargs: reply(ctx, text, **kwargs), prompt)
     if not await ctx.command.can_run(ctx):
         raise commands.CheckFailure("Your permissions changed.")

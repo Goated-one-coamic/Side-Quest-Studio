@@ -23,10 +23,17 @@ def target_ok(actor, target):
 
 def role_ok(actor, role):
     guild = role.guild
-    require(not role.managed and not role.is_default(), "Discord manages that role.")
     require(
-        guild.me.top_role > role and (actor.id == guild.owner_id or actor.top_role > role),
-        "Both you and the bot must rank above the role.",
+        not role.managed and not role.is_default(), "Choose a regular role other than @everyone."
+    )
+    require(guild.me.guild_permissions.manage_roles, "I need the Manage Roles permission.")
+    require(
+        guild.me.top_role > role,
+        "Move my highest role above the role you want to manage.",
+    )
+    require(
+        actor.id == guild.owner_id or actor.top_role > role,
+        "Your highest role must be above this role.",
     )
     require(role.permissions <= actor.guild_permissions, "The role contains permissions you lack.")
     if actor.id != guild.owner_id:
@@ -39,7 +46,10 @@ def role_ok(actor, role):
 
 
 def self_role_ok(role):
-    require(role is not None and role.is_assignable(), "The bot cannot assign that role.")
+    require(
+        role is not None and role.is_assignable(), "Choose a regular role below my highest role."
+    )
+    require(role.guild.me.guild_permissions.manage_roles, "I need the Manage Roles permission.")
     require(
         not any(getattr(role.permissions, p, False) for p in DANGEROUS),
         "Self-service roles must have ordinary member permissions.",

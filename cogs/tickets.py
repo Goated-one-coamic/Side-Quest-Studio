@@ -11,7 +11,9 @@ import discord
 from discord.ext import commands
 
 from core.access import gated, require
-from core.ui import card, confirmed, listing, reply
+from core.ui import card, confirmation, confirmed, listing, reply
+
+DELETE_PROMPT = "Export the transcript and permanently delete this closed ticket channel?"
 
 
 def private_access(guild, member, role):
@@ -73,14 +75,18 @@ def resolve_category(entered, names):
     if entered in names:
         return entered
     matches = [name for name in names if name.strip().casefold() == entered.strip().casefold()]
+    if not matches:
+        parent_id = entered.removeprefix("<#").removesuffix(">")
+        if parent_id.isascii() and parent_id.isdecimal() and len(parent_id) <= 20:
+            matches = [name for name, parent in names.items() if parent == int(parent_id)]
     if len(matches) == 1:
         return matches[0]
     if matches:
         raise commands.BadArgument(
-            "Several saved categories match. Choose the exact name from the suggestions."
+            "Several saved categories match. Choose the exact name from the ticket category suggestions."
         )
     raise commands.BadArgument(
-        f"Unknown ticket category `{entered[:70]}`. Choose a saved name or create one with /ticket setup."
+        f"Unknown ticket category `{entered[:70]}`. Choose a saved name with /ticket categories or create one with /ticket setup."
     )
 
 
@@ -168,9 +174,16 @@ class Controls(TicketView):
             "rename",
             "transcript",
             "reopen",
+            "delete",
         ):
             label = {"add": "Add member", "remove": "Remove member"}.get(action, action.title())
-            button = discord.ui.Button(label=label, custom_id="ticket:control:" + action)
+            button = discord.ui.Button(
+                label=label,
+                custom_id="ticket:control:" + action,
+                style=discord.ButtonStyle.danger
+                if action == "delete"
+                else discord.ButtonStyle.secondary,
+            )
 
             async def click(i, op=action):
                 if op in {"add", "remove", "rename", "close"}:
@@ -279,12 +292,24 @@ class Tickets(commands.Cog):
         )
         await reply(ctx, f"Category {name} saved. Use ticket panel to publish it.")
 
-    async def category_names(self, guild_id):
+    async def saved_categories(self, guild_id):
         rows = await self.bot.db.rows(
-            "SELECT name FROM ticket_categories WHERE guild=? ORDER BY name COLLATE NOCASE, name",
+            "SELECT name,parent FROM ticket_categories WHERE guild=? ORDER BY name COLLATE NOCASE, name",
             guild_id,
         )
-        return [row["name"] for row in rows]
+        return {row["name"]: row["parent"] for row in rows}
+
+    @gated("administrator")
+    @ticket.command(name="categories")
+    async def categories(self, ctx):
+        """List the saved ticket category names and their destination categories."""
+        saved = await self.saved_categories(ctx.guild.id)
+        await listing(
+            ctx,
+            "Ticket categories",
+            [f"`{name}` · <#{parent}>" for name, parent in saved.items()]
+            or ["Run `/ticket setup` to create a category."],
+        )
 
     @gated("administrator")
     @ticket.command(name="panel")
@@ -305,7 +330,7 @@ class Tickets(commands.Cog):
         footer: str = "Cosmic ki baddie",
     ):
         """Publish a panel. Separate categories with | and optional label, emoji, style with ~."""
-        names = await self.category_names(ctx.guild.id)
+        names = await self.saved_categories(ctx.guild.id)
         if not names:
             raise commands.BadArgument(
                 "This server has no ticket categories. Run /ticket setup first, then publish the panel."
@@ -315,7 +340,7 @@ class Tickets(commands.Cog):
                 raise commands.BadArgument(
                     "Choose a saved category in the categories field, or enter several separated by |."
                 )
-            entries = [[names[0]]]
+            entries = [[next(iter(names))]]
         else:
             entries = panel_fields(categories)
         items = []
@@ -373,7 +398,7 @@ class Tickets(commands.Cog):
             )
         except commands.CheckFailure:
             return []
-        names = await self.category_names(interaction.guild_id)
+        names = await self.saved_categories(interaction.guild_id)
         entries = panel_fields(current)
         partial = entries.pop()
         if len(partial) > 1 or len(entries) >= 25:
@@ -390,7 +415,7 @@ class Tickets(commands.Cog):
             value = prefix + escape_field(name)
             if (
                 name not in selected
-                and partial[0].casefold() in name.casefold()
+                and (partial[0].casefold() in name.casefold() or partial[0] == str(names[name]))
                 and len(value) <= 100
             ):
                 choices.append(discord.app_commands.Choice(name=name, value=value))
@@ -594,12 +619,34 @@ class Tickets(commands.Cog):
             await self.bot.access(
                 SimpleNamespace(guild=i.guild, author=i.user, channel=i.channel, command=cmd)
             )
+            if action == "delete":
+                await self.check_delete(i.guild, i.channel, i.user)
+
+                async def send(prompt, **kwargs):
+                    return await i.followup.send(prompt, ephemeral=True, wait=True, **kwargs)
+
+                accepted = await confirmation(i.user.id, send, DELETE_PROMPT)
+                await self.bot.access(
+                    SimpleNamespace(
+                        guild=accepted.guild,
+                        author=accepted.user,
+                        channel=accepted.channel,
+                        command=cmd,
+                    )
+                )
+                result = await self.act(accepted.guild, accepted.channel, accepted.user, "delete")
+                return await accepted.followup.send(result, ephemeral=True)
             result = await self.act(i.guild, i.channel, i.user, action, value)
             if isinstance(result, Path):
                 await i.followup.send(file=discord.File(result), ephemeral=True)
             else:
                 await i.followup.send(result, ephemeral=True)
-        except (ValueError, commands.CheckFailure, discord.HTTPException) as exc:
+        except (
+            ValueError,
+            commands.UserInputError,
+            commands.CheckFailure,
+            discord.HTTPException,
+        ) as exc:
             await i.followup.send(str(exc)[:1000], ephemeral=True)
 
     @ticket.command(name="claim")
@@ -660,14 +707,16 @@ class Tickets(commands.Cog):
             await ctx.author.send(file=discord.File(result))
             await reply(ctx, "Transcript delivered by DM.")
 
+    async def check_delete(self, guild, channel, user):
+        row = await self.find(guild.id, channel.id)
+        require(staff(row, user), "Ticket staff access required.")
+        require(row["status"] == "closed", "Close the ticket before deletion.")
+
     @ticket.command(name="delete")
     async def ticket_delete(self, ctx):
         """Delete the current ticket."""
-        row = await self.find(ctx.guild.id, ctx.channel.id)
-        require(staff(row, ctx.author), "Ticket staff access required.")
-        await confirmed(
-            ctx, "Export the transcript and permanently delete this closed ticket channel?"
-        )
+        await self.check_delete(ctx.guild, ctx.channel, ctx.author)
+        await confirmed(ctx, DELETE_PROMPT)
         result = await self.act(ctx.guild, ctx.channel, ctx.author, "delete")
         if ctx.interaction:
             await reply(ctx, result)

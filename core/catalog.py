@@ -54,7 +54,7 @@ async def main():
                 if (
                     cmd.parent
                     and cmd.root_parent.name == "ticket"
-                    and cmd.name not in {"setup", "panel", "stats"}
+                    and cmd.name not in {"categories", "setup", "panel", "stats"}
                 ):
                     perms.append(
                         "opener or ticket staff" if cmd.name == "close" else "ticket staff"

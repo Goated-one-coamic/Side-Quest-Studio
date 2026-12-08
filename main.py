@@ -18,6 +18,8 @@ logger = logging.getLogger("cosmic")
 
 
 async def prefix(bot, message):
+    if message.content.split(maxsplit=1)[:1] == [".config"]:
+        return "."
     if message.guild:
         return await bot.db.get(message.guild.id, "general", "prefix", bot.default_prefix)
     return bot.default_prefix
@@ -75,7 +77,6 @@ class Cosmic(commands.Bot):
             if permission in {
                 "manage_channels",
                 "manage_messages",
-                "manage_roles",
                 "manage_webhooks",
                 "send_tts_messages",
             } and not getattr(ctx.channel.permissions_for(ctx.author), permission):
@@ -193,7 +194,9 @@ class Cosmic(commands.Bot):
     async def on_command_error(self, ctx, error):
         if isinstance(error, commands.CommandNotFound):
             return
-        cause = getattr(error, "original", error)
+        cause = error
+        while hasattr(cause, "original"):
+            cause = cause.original
         if isinstance(
             cause,
             (

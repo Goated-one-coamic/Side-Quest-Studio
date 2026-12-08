@@ -32,6 +32,9 @@ Discord’s standard bot API does not expose members’ invoices or private bill
 
 | Prefix usage | Slash path | Access | Function |
 | --- | --- | --- | --- |
+| `!activityrole` | `/activityrole list` | administrator | View automatic roles for visible Discord activities. |
+| `!activityrole remove <role>` | `/activityrole remove` | administrator | Remove an activity rule. Roles assigned by it clear on the next presence update. |
+| `!activityrole set <role> <"playing"\|"streaming"\|"listening"\|"watching"\|"competing"\|"custom"> [text]` | `/activityrole set` | administrator | Assign a dedicated role for an activity type and optional matching text. |
 | `!autorole` | `/autorole status` | administrator | Inspect roles assigned automatically on join or Spotify presence. |
 | `!autorole bots` | `/autorole bots status` | administrator | Inspect bots auto role settings. |
 | `!autorole bots add <role>` | `/autorole bots add` | administrator | add bots auto role settings. |
@@ -96,7 +99,7 @@ Discord’s standard bot API does not expose members’ invoices or private bill
 | `!automation` | `/automation list` | manage_guild | List custom event announcements. |
 | `!automation remove <event>` | `/automation remove` | manage_guild | Remove a server event announcement. |
 | `!automation set <event> <channel> <message>` | `/automation set` | manage_guild | Announce a server event. Use {server}, {event}, and {detail}. |
-| `!logchannel <"members"\|"messages"\|"roles"\|"channels"\|"permissions"\|"voice"\|"moderation"\|"tickets"\|"security"\|"automod"\|"media"\|"reports"> <channel>` | `/logchannel` | manage_guild | Set a logging destination for one event category. |
+| `!logchannel ["members"\|"messages"\|"roles"\|"channels"\|"permissions"\|"voice"\|"moderation"\|"tickets"\|"security"\|"automod"\|"media"\|"reports"] [channel] [clear=False]` | `/logchannel` | manage_guild | View log destinations, set a channel, or clear a destination. |
 | `!react` | `/react status` | manage_guild | Inspect keyword-triggered automatic reactions. |
 | `!react add <channel> <keyword> <emoji> [enabled=True]` | `/react add` | manage_guild | React to matching text in a channel using space-separated emoji. |
 | `!react list` | `/react list` | manage_guild | List keyword reaction rules. |
@@ -107,7 +110,8 @@ Discord’s standard bot API does not expose members’ invoices or private bill
 
 | Prefix usage | Slash path | Access | Function |
 | --- | --- | --- | --- |
-| `!commandrole <command> <role> <restricted>` | `/commandrole` | administrator, server owner | Add or remove an additional required staff role for a command. |
+| `!commandrole <command> [role] [restricted=True]` | `/commandrole` | administrator, server owner | Show, add, or remove a command’s required roles. Existing permissions still apply. |
+| `!config` | `/config` | administrator | Open the server configuration menu for roles, commands, logs, tickets and more. |
 | `!dashboard` | `/dashboard` | administrator | Browse administration sections and find editable settings by command. |
 | `!prefix <prefix>` | `/prefix` | manage_guild | Set the server's prefix (1–10 visible characters). |
 
@@ -190,22 +194,23 @@ Discord’s standard bot API does not expose members’ invoices or private bill
 
 | Prefix usage | Slash path | Access | Function |
 | --- | --- | --- | --- |
-| `!give <member> <role> <reason>` | `/give` | manage_roles | Give one eligible member a role. |
+| `!give <member> <role> [reason=Role assignment]` | `/give` | manage_roles | Give one eligible member a role. |
 | `!removerole <member> <role> <reason>` | `/removerole info` | administrator | Remove a role from an eligible member. |
 | `!removerole all <role>` | `/removerole all` | administrator | Remove a role for eligible all members with confirmation. |
 | `!removerole bots <role>` | `/removerole bots` | administrator | Remove a role for eligible bots members with confirmation. |
 | `!removerole humans <role>` | `/removerole humans` | administrator | Remove a role for eligible humans members with confirmation. |
 | `!role <role>` | `/role info` | manage_roles | Inspect a server role and its permissions. |
-| `!role add <member> <role> <reason>` | `/role add` | manage_roles | Assign a server role. |
+| `!role add <member> <role> [reason=Role assignment]` | `/role add` | manage_roles | Assign a server role. |
 | `!role all <role>` | `/role all` | administrator, manage_roles | Assign a role for eligible all members with confirmation. |
 | `!role bots <role>` | `/role bots` | administrator, manage_roles | Assign a role for eligible bots members with confirmation. |
 | `!role compare <first> <second>` | `/role compare` | manage_roles | List differences between two roles' base permissions. |
+| `!role config <role>` | `/role config` | manage_roles | Review general, membership, text, voice and moderation permissions for a role. |
 | `!role create <name>` | `/role create` | manage_roles | Create an ordinary role with no elevated permissions. |
 | `!role delete <role>` | `/role delete` | manage_roles | Delete a lower-ranked role after confirmation. |
 | `!role edit <role> <name> <color> <position>` | `/role edit` | manage_roles | Edit role name, color and rank below both actors. |
 | `!role humans <role>` | `/role humans` | administrator, manage_roles | Assign a role for eligible humans members with confirmation. |
 | `!role permission <role> <permission> <enabled>` | `/role permission` | manage_roles | Edit a single role permission. Elevated grants require the server owner. |
-| `!role preset <role> <preset>` | `/role preset` | manage_roles | Apply a reader, participant, or voice preset to a lower role. |
+| `!role preset <role> <"reader"\|"participant"\|"voice"\|"general"\|"moderator">` | `/role preset` | manage_roles | Replace base permissions with a general, moderator, or other preset. |
 | `!role remove <member> <role> <reason>` | `/role remove` | manage_roles | Remove a server role. |
 | `!role temp <member> <role> <minutes> <reason>` | `/role temp` | manage_roles | Assign a role until its expiration. |
 | `!role unverified <role>` | `/role unverified` | administrator, manage_roles | Assign a role for eligible unverified members with confirmation. |
@@ -269,6 +274,7 @@ Discord’s standard bot API does not expose members’ invoices or private bill
 | --- | --- | --- | --- |
 | `!ticket` | `/ticket status` | Member | Show the current ticket's number, state and claim. |
 | `!ticket add <member>` | `/ticket add` | ticket staff | Add the current ticket. |
+| `!ticket categories` | `/ticket categories` | administrator | List the saved ticket category names and their destination categories. |
 | `!ticket claim` | `/ticket claim` | ticket staff | Claim the current ticket. |
 | `!ticket close <value>` | `/ticket close` | opener or ticket staff | Close the current ticket. |
 | `!ticket controls` | `/ticket controls` | ticket staff | Repost persistent controls in an existing ticket channel. |

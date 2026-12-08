@@ -127,3 +127,49 @@ class TicketPanelTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.suggestions("Help 00~" + "A" * 90 + "|Help"))
         await self.bot.db.put(5, "command_roles", "ticket panel", [123])
         self.assertFalse(await self.suggestions(""))
+
+    async def test_parent_channel_id_and_ambiguous_category(self):
+        await self.save_category("General Help")
+        self.assertEqual([choice.name for choice in await self.suggestions("6")], ["General Help"])
+        args = (self.cog, self.ctx, self.dest, "Tickets", "Choose")
+        await self.cog.panel.callback(*args, categories="<#6>")
+        self.assertEqual(self.dest.send.await_args.kwargs["view"].children[0].label, "General Help")
+        await self.save_category("Staff Help")
+        with self.assertRaisesRegex(commands.BadArgument, "Several saved categories"):
+            await self.cog.panel.callback(*args, categories="6")
+
+    async def test_delete_button_checks_staff_and_confirmation(self):
+        from cogs.tickets import Controls
+
+        await self.bot.db.execute(
+            "INSERT INTO tickets(guild,channel,creator,staff,category,status) VALUES(5,37,8,7,'Help','closed')"
+        )
+        channel = MagicMock(id=37, delete=AsyncMock())
+        i = NS(
+            guild=self.guild,
+            channel=channel,
+            user=self.author,
+            response=AsyncMock(),
+            followup=AsyncMock(),
+        )
+        button = next(
+            c for c in Controls(self.cog).children if c.custom_id == "ticket:control:delete"
+        )
+        self.author.guild_permissions = discord.Permissions.none()
+        with (
+            patch("cogs.tickets.confirmation", new_callable=AsyncMock) as confirm,
+            patch.object(self.cog, "transcript", new_callable=AsyncMock) as transcript,
+        ):
+            await button.callback(i)
+            confirm.assert_not_awaited()
+            channel.delete.assert_not_awaited()
+            self.author.guild_permissions = discord.Permissions.all()
+            confirm.side_effect = commands.UserInputError("Operation cancelled or expired.")
+            await button.callback(i)
+            channel.delete.assert_not_awaited()
+            confirm.side_effect = None
+            confirm.return_value = i
+            await button.callback(i)
+            transcript.assert_awaited_once()
+            channel.delete.assert_awaited_once()
+            self.assertEqual((await self.cog.find(5, 37))["status"], "deleted")

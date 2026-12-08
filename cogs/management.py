@@ -1,3 +1,5 @@
+from typing import Literal
+
 import discord
 from discord.ext import commands, tasks
 
@@ -6,12 +8,23 @@ from core.access import dangerous, gated, require, role_ok, target_ok
 from core.overwrites import restore, restrict
 from core.ui import confirmed, listing, reply
 
+PERMISSION_GROUPS = {
+    "General": discord.Permissions.general(),
+    "Membership": discord.Permissions.membership(),
+    "Text": discord.Permissions.text(),
+    "Voice": discord.Permissions.voice(),
+    "Events": discord.Permissions.events(),
+}
+
 
 async def member_role(ctx, member, role, adding, reason, minutes=None):
-    target_ok(ctx.author, member)
+    if ctx.author.id != ctx.guild.owner_id or member.id != ctx.author.id:
+        target_ok(ctx.author, member)
     role_ok(ctx.author, role)
-    if adding and role.permissions.administrator:
-        raise ValueError("Assign administrator roles manually in Discord.")
+    require(
+        not adding or not role.permissions.administrator,
+        "Administrator roles must be assigned in Discord server settings.",
+    )
     db = ctx.bot.db
     key = f"{member.id}/{role.id}"
     async with db.lock:
@@ -83,10 +96,12 @@ class Management(commands.Cog, name="Server Management"):
         )
 
     @role.command(name="add")
-    async def role_add(self, ctx, member: discord.Member, role: discord.Role, *, reason: str):
+    async def role_add(
+        self, ctx, member: discord.Member, role: discord.Role, *, reason: str = "Role assignment"
+    ):
         """Assign a server role."""
         await member_role(ctx, member, role, True, reason)
-        await reply(ctx, "Role updated.")
+        await reply(ctx, f"Assigned {role.mention} to {member.mention}.")
 
     @role.command(name="remove")
     async def role_remove(self, ctx, member: discord.Member, role: discord.Role, *, reason: str):
@@ -143,11 +158,36 @@ class Management(commands.Cog, name="Server Management"):
         )
         await reply(ctx, "Role updated.")
 
+    @role.command(name="config")
+    async def role_config(self, ctx, role: discord.Role):
+        """Review general, membership, text, voice and moderation permissions for a role."""
+        perms = role.permissions
+        lines = [
+            "Use `/role permission` to toggle a permission or `/role preset` to apply a preset."
+        ]
+        groups = {"Moderation and management": []}
+        for name, enabled in perms:
+            group = (
+                "Moderation and management"
+                if dangerous(name) and name != "administrator"
+                else next(
+                    (label for label, mask in PERMISSION_GROUPS.items() if getattr(mask, name)),
+                    "Other",
+                )
+            )
+            groups.setdefault(group, []).append(
+                f"{'✓' if enabled else '–'} {name.replace('_', ' ').title()}"
+            )
+        for group, entries in groups.items():
+            if entries:
+                lines.extend([f"**{group}**", *sorted(entries)])
+        await listing(ctx, f"{role.name} permissions", lines)
+
     @role.command(name="permission")
     async def role_permission(self, ctx, role: discord.Role, permission: str, enabled: bool):
         """Edit a single role permission. Elevated grants require the server owner."""
         role_ok(ctx.author, role)
-        perms = role.permissions
+        permission = "_".join(permission.casefold().split())
         require(permission in discord.Permissions.VALID_FLAGS, "Unknown permission name.")
         require(
             not enabled or getattr(ctx.author.guild_permissions, permission),
@@ -159,13 +199,32 @@ class Management(commands.Cog, name="Server Management"):
                 "This grant requires manual review by the server owner.",
             )
             await confirmed(ctx, f"Grant dangerous permission {permission} to {role}?")
-        setattr(perms, permission, enabled)
-        await role.edit(permissions=perms, reason=audit_reason(ctx, "Permission edit"))
+        async with ctx.bot.db.lock:
+            role = await ctx.guild.fetch_role(role.id)
+            role_ok(ctx.author, role)
+            perms = role.permissions
+            setattr(perms, permission, enabled)
+            await role.edit(permissions=perms, reason=audit_reason(ctx, "Permission edit"))
+        await record(ctx, "role permission", role.id, f"{permission} = {enabled}")
         await reply(ctx, "Permission updated.")
 
+    @role_permission.autocomplete("permission")
+    async def permission_choices(self, interaction: discord.Interaction, current: str):
+        query = current.casefold().replace("_", " ")
+        return [
+            discord.app_commands.Choice(name=p.replace("_", " ").title(), value=p)
+            for p, _ in discord.Permissions.none()
+            if query in p.replace("_", " ")
+        ][:25]
+
     @role.command(name="preset")
-    async def role_preset(self, ctx, role: discord.Role, preset: str):
-        """Apply a reader, participant, or voice preset to a lower role."""
+    async def role_preset(
+        self,
+        ctx,
+        role: discord.Role,
+        preset: Literal["reader", "participant", "voice", "general", "moderator"],
+    ):
+        """Replace base permissions with a general, moderator, or other preset."""
         role_ok(ctx.author, role)
         values = {
             "reader": ["view_channel", "read_message_history"],
@@ -177,12 +236,29 @@ class Management(commands.Cog, name="Server Management"):
             ],
             "voice": ["view_channel", "connect", "speak"],
         }
-        require(preset in values, "Choose reader, participant, or voice.")
+        values["general"] = values["participant"] + ["use_application_commands"]
+        values["moderator"] = values["general"] + [
+            "manage_messages",
+            "moderate_members",
+            "view_audit_log",
+        ]
+        if preset == "moderator":
+            require(
+                ctx.author.id == ctx.guild.owner_id,
+                "Only the server owner can apply the Moderator preset.",
+            )
         perms = discord.Permissions(**{k: True for k in values[preset]})
         require(perms <= ctx.author.guild_permissions, "Preset exceeds your permissions.")
-        await confirmed(ctx, f"Replace {role.name}'s base permissions with the {preset} preset?")
-        role_ok(ctx.author, role)
-        await role.edit(permissions=perms, reason=audit_reason(ctx, "Role preset"))
+        labels = ", ".join(name.replace("_", " ") for name in values[preset])
+        await confirmed(
+            ctx, f"Replace {role.name}'s base permissions with {preset}?\nPermissions: {labels}."
+        )
+        async with ctx.bot.db.lock:
+            role = await ctx.guild.fetch_role(role.id)
+            role_ok(ctx.author, role)
+            require(perms <= ctx.author.guild_permissions, "Preset exceeds your permissions.")
+            await role.edit(permissions=perms, reason=audit_reason(ctx, "Role preset"))
+        await record(ctx, "role preset", role.id, preset)
         await reply(ctx, "Preset applied.")
 
     @role.command(name="compare")
@@ -282,6 +358,11 @@ class Management(commands.Cog, name="Server Management"):
 
     async def channels(self, ctx, permission, undo, mass, reason):
         destinations = ctx.guild.text_channels if mass else [ctx.channel]
+        if not mass:
+            require(
+                ctx.channel.permissions_for(ctx.author).manage_roles,
+                "You need Manage Roles in this channel.",
+            )
         if mass:
             await confirmed(ctx, f"Change {permission} in {len(destinations)} channels?")
         op = restore if undo else restrict

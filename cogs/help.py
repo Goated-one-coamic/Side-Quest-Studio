@@ -21,7 +21,7 @@ def details(cmd, prefix):
     if (
         cmd.parent
         and cmd.root_parent.name == "ticket"
-        and cmd.name not in {"panel", "setup", "stats"}
+        and cmd.name not in {"categories", "panel", "setup", "stats"}
     ):
         perms.append("ticket opener or staff" if cmd.name == "close" else "ticket staff")
     usage = f"{prefix}{cmd.qualified_name} {cmd.signature}".strip()

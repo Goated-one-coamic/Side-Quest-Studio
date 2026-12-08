@@ -17,7 +17,7 @@ SECTIONS = {
     "Anti-Nuke": ("antinuke", "emergency", "whitelist"),
     "Anti-Spam": ("automod threshold", "automod toggle", "automod duration"),
     "AutoMod": ("automod", "blacklistword"),
-    "Auto Roles": ("autorole", "vanityroles"),
+    "Auto Roles": ("autorole", "vanityroles", "activityrole"),
     "Welcome & Goodbye": ("welcome", "goodbye"),
     "Tickets": ("ticket",),
     "Role Management": ("role", "topcheck", "give"),
@@ -28,13 +28,25 @@ SECTIONS = {
     "Notifications": ("setnotif",),
     "Permissions": (
         "commandrole",
+        "role config",
         "role permission",
         "role preset",
         "channel permission",
         "info permissions",
     ),
-    "Bot Configuration": ("prefix", "dashboard"),
+    "Bot Configuration": ("prefix", "dashboard", "config"),
+    "Other Commands": (),
 }
+
+
+def in_section(command, section):
+    roots = SECTIONS[section]
+    if section == "Other Commands":
+        roots = tuple(root for group in SECTIONS.values() for root in group)
+        return not any(command == root or command.startswith(root + " ") for root in roots)
+    return any(command == root or command.startswith(root + " ") for root in roots)
+
+
 Event = Literal[
     "members",
     "messages",
@@ -125,13 +137,10 @@ class RunSetting(discord.ui.Modal, title="Run an administration command"):
             return
         original = self.menu.ctx
         cmd = original.bot.get_command(self.command_name.value.strip())
-        roots = SECTIONS[self.menu.section]
         if (
             not cmd
-            or cmd.name == "dashboard"
-            or not any(
-                cmd.qualified_name == r or cmd.qualified_name.startswith(r + " ") for r in roots
-            )
+            or cmd.qualified_name in {"dashboard", "config"}
+            or not in_section(cmd.qualified_name, self.menu.section)
         ):
             await i.response.send_message(
                 "Choose a command from the selected section.", ephemeral=True
@@ -185,25 +194,58 @@ class Administration(commands.Cog, name="Automation"):
     @commands.hybrid_command(extras={"category": "Configuration"})
     async def dashboard(self, ctx):
         """Browse administration sections and find editable settings by command."""
+        await self.configuration_menu(ctx)
+
+    @gated("administrator")
+    @commands.hybrid_command(extras={"category": "Configuration"})
+    async def config(self, ctx):
+        """Open the server configuration menu for roles, commands, logs, tickets and more."""
+        await self.configuration_menu(ctx)
+
+    async def configuration_menu(self, ctx):
         prefix = await ctx.bot.db.get(ctx.guild.id, "general", "prefix", ctx.bot.default_prefix)
         allowed = await visible(ctx)
         sections = {}
-        for name, roots in SECTIONS.items():
-            entries = [
-                details(c, prefix)
-                for c in allowed
-                if any(c.qualified_name == r or c.qualified_name.startswith(r + " ") for r in roots)
-            ]
+        for name in SECTIONS:
+            entries = [details(c, prefix) for c in allowed if in_section(c.qualified_name, name)]
+            if name == "General Settings":
+                entries.insert(
+                    0,
+                    "Choose a section, then use **Run command** to change a setting. "
+                    "Use **Permissions** for command access and **Logging** for channel destinations.",
+                )
             sections[name] = pages(name, entries)
         menu = Dashboard(ctx, sections)
         await reply(ctx, embed=menu.pages[0], view=menu)
 
     @gated("manage_guild")
     @commands.hybrid_command()
-    async def logchannel(self, ctx, event: Event, channel: discord.TextChannel):
-        """Set a logging destination for one event category."""
-        await ctx.bot.db.put(ctx.guild.id, "logs", event, channel.id)
-        await reply(ctx, f"{event} logs will go to {channel.mention}.")
+    async def logchannel(
+        self, ctx, event: Event = None, channel: discord.TextChannel = None, clear: bool = False
+    ):
+        """View log destinations, set a channel, or clear a destination."""
+        db = ctx.bot.db
+        if clear:
+            require(
+                event is not None and channel is None,
+                "Choose an event and leave the channel blank to clear it.",
+            )
+            await db.drop(ctx.guild.id, "logs", event)
+            return await reply(ctx, f"Cleared the {event} destination.")
+        if channel:
+            require(event is not None, "Choose the event category for this channel.")
+            await db.put(ctx.guild.id, "logs", event, channel.id)
+            return await reply(ctx, f"{event} logs will go to {channel.mention}.")
+        entries = await db.entries(ctx.guild.id, "logs")
+        events = [event] if event else Event.__args__
+        await listing(
+            ctx,
+            "Log channels",
+            [
+                f"{name} · <#{entries[name]}>" if name in entries else f"{name} · unset"
+                for name in events
+            ],
+        )
 
     @gated("manage_guild")
     @commands.hybrid_group(invoke_without_command=True, fallback="list")

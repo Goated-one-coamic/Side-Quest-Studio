@@ -7,6 +7,22 @@ from discord.ext import commands
 from core.access import gated, require, role_ok, self_role_ok
 from core.ui import card, confirmed, listing, reply
 
+ActivityKind = Literal["playing", "streaming", "listening", "watching", "competing", "custom"]
+
+
+def matches_activity(activities, rule):
+    kind = discord.ActivityType[rule["kind"]]
+    query = rule["text"].casefold()
+    return any(
+        activity.type == kind
+        and (
+            not query
+            or query in (getattr(activity, "name", None) or "").casefold()
+            or query in str(activity).casefold()
+        )
+        for activity in activities
+    )
+
 
 class RolePanel(discord.ui.View):
     def __init__(self, cog, cfg):
@@ -128,7 +144,9 @@ class Assignment(commands.Cog, name="Auto Roles"):
         require(
             ctx.bot.intents.presences, "Enable presence intent on the host and in Discord first."
         )
-        await ctx.bot.db.put(ctx.guild.id, "autoroles", "spotify", role.id)
+        async with ctx.bot.db.lock:
+            await self.check_activity_role(ctx, role, "spotify")
+            await ctx.bot.db.put(ctx.guild.id, "autoroles", "spotify", role.id)
         await reply(ctx, "Auto roles updated.")
 
     @ar_spotify.command(name="remove")
@@ -183,9 +201,93 @@ class Assignment(commands.Cog, name="Auto Roles"):
                 m.guild.id, None, "role assignment failed", m.id, str(exc)[:500]
             )
 
+    @gated("administrator")
+    @commands.hybrid_group(invoke_without_command=True, fallback="list")
+    async def activityrole(self, ctx):
+        """View automatic roles for visible Discord activities."""
+        entries = await ctx.bot.db.entries(ctx.guild.id, "activity_roles")
+        lines = [
+            f"<@&{rid}> · {rule['kind']} · {rule['text'] or 'any activity name'}"
+            for rid, rule in entries.items()
+        ]
+        if not ctx.bot.intents.presences:
+            lines.insert(
+                0, "Enable Presence Intent in Discord and set ENABLE_PRESENCES=true on the host."
+            )
+        await listing(ctx, "Activity roles", lines)
+
+    @activityrole.command(name="set")
+    async def activity_set(self, ctx, role: discord.Role, kind: ActivityKind, *, text: str = ""):
+        """Assign a dedicated role for an activity type and optional matching text."""
+        role_ok(ctx.author, role)
+        self_role_ok(role)
+        db = ctx.bot.db
+        async with db.lock:
+            await self.check_activity_role(ctx, role, "activity")
+            await db.put(
+                ctx.guild.id, "activity_roles", role.id, {"kind": kind, "text": text.strip()}
+            )
+        status = "Activity role saved."
+        if not ctx.bot.intents.presences:
+            status += " Enable Presence Intent in Discord and set ENABLE_PRESENCES=true on the host to activate it."
+        await reply(ctx, status)
+
+    @activityrole.command(name="remove")
+    async def activity_remove(self, ctx, role: discord.Role):
+        """Remove an activity rule. Roles assigned by it clear on the next presence update."""
+        async with ctx.bot.db.lock:
+            await ctx.bot.db.drop(ctx.guild.id, "activity_roles", role.id)
+        await reply(ctx, f"Removed the activity rule for {role.mention}.")
+
+    async def check_activity_role(self, ctx, role, source):
+        db = ctx.bot.db
+        modes = {
+            "spotify": await db.get(ctx.guild.id, "autoroles", "spotify") == role.id,
+            "vanity": await db.get(ctx.guild.id, "vanity", "role") == role.id,
+            "activity": await db.get(ctx.guild.id, "activity_roles", role.id) is not None,
+        }
+        require(
+            not any(used for name, used in modes.items() if name != source),
+            "Choose a dedicated role. This role is used by another activity rule.",
+        )
+
+    async def sync_activity_roles(self, member):
+        db = self.bot.db
+        gid = member.guild.id
+        async with db.lock:
+            tracked = set(await db.get(gid, "activity_role_members", member.id, []))
+            rules = await db.entries(gid, "activity_roles")
+            activities = () if member.status == discord.Status.offline else member.activities
+            matching = {
+                int(rid) for rid, rule in rules.items() if matches_activity(activities, rule)
+            }
+            current = {r.id for r in member.roles}
+            for rid in (matching - current) | (tracked - matching):
+                role = member.guild.get_role(rid)
+                if rid not in matching and (role is None or rid not in current):
+                    tracked.discard(rid)
+                    continue
+                try:
+                    self_role_ok(role)
+                    if rid in matching:
+                        await member.add_roles(role, reason="Matched an activity role")
+                        tracked.add(rid)
+                    else:
+                        await member.remove_roles(role, reason="Activity role no longer matches")
+                        tracked.discard(rid)
+                except (commands.CheckFailure, discord.HTTPException) as exc:
+                    await db.audit(gid, None, "activity role failed", member.id, str(exc)[:500])
+            if tracked:
+                await db.put(gid, "activity_role_members", member.id, sorted(tracked))
+            else:
+                await db.drop(gid, "activity_role_members", member.id)
+
     @commands.Cog.listener()
     async def on_presence_update(self, before, after):
-        if after.bot or after.status == discord.Status.offline:
+        if after.bot:
+            return
+        await self.sync_activity_roles(after)
+        if after.status == discord.Status.offline:
             return
         db = self.bot.db
         spotify = await db.get(after.guild.id, "autoroles", "spotify")
@@ -227,8 +329,10 @@ class Assignment(commands.Cog, name="Auto Roles"):
         role_ok(ctx.author, role)
         self_role_ok(role)
         require(ctx.bot.intents.presences, "Enable presence intent first.")
-        for k, v in {"role": role.id, "phrase": phrase, "enabled": True}.items():
-            await ctx.bot.db.put(ctx.guild.id, "vanity", k, v)
+        async with ctx.bot.db.lock:
+            await self.check_activity_role(ctx, role, "vanity")
+            for k, v in {"role": role.id, "phrase": phrase, "enabled": True}.items():
+                await ctx.bot.db.put(ctx.guild.id, "vanity", k, v)
         await reply(ctx, "Status role enabled.")
 
     @vanityroles.command(name="toggle")
